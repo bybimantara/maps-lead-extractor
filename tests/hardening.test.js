@@ -253,7 +253,7 @@ function runTests() {
       mapsUrl: 'https://www.google.com/maps/place/x'
     };
     const stale = { id: '0x9:0x9', title: 'Resto Beda', phone: '08999999', address: 'Jl. Z' };
-    assert.deepEqual(MapsExtractor.mergeLead(summary, stale), summary);
+    assert.deepEqual(MapsExtractor.mergeLead(summary, stale), MapsExtractor.enrichLead(summary));
 
     const partialDetail = { id: '0x1:0x2', title: 'Kopi Nusantara', phone: '', address: '', website: 'https://kopi.id' };
     const merged = MapsExtractor.mergeLead(summary, partialDetail);
@@ -437,6 +437,93 @@ function runTests() {
       assert.equal(storageData.maps_leads_data[0].phone, '0811111111');
       assert.equal(storageSetCalls >= 1 && storageSetCalls <= 2, true, `Expected batched storage write <=2, got ${storageSetCalls}`);
       assert.ok(statusEvents.some(e => e.state === 'FINISHED' && e.totalCount === 2));
+    });
+
+    // 5. Wave 2 (v1.2) B2B Enrichment, Geo, TSV, & Security Checks
+    test('Extractor extracts coordinates, unwraps Google redirect, and matches ellipsis-truncated titles', () => {
+      const coordsPin = MapsExtractor.extractCoordinates('https://www.google.com/maps/place/X/data=!3d-6.2297!4d106.8091');
+      assert.deepEqual(coordsPin, { latitude: -6.2297, longitude: 106.8091 });
+
+      const coordsAt = MapsExtractor.extractCoordinates('https://www.google.com/maps/place/X/@-6.1751,106.865,17z');
+      assert.deepEqual(coordsAt, { latitude: -6.1751, longitude: 106.865 });
+
+      assert.equal(
+        MapsExtractor.cleanWebsiteUrl('https://www.google.com/url?q=https://kopinusantara.id/menu&sa=U'),
+        'https://kopinusantara.id/menu'
+      );
+
+      const summary = { id: '0x1:0x2', title: 'Kopi Kenangan Senopati...', phone: '08123456789' };
+      const detail = { id: '0x1:0x2', title: 'Kopi Kenangan Senopati Jakarta', website: 'https://kopikenangan.com', rating: 4.8, reviewCount: 120 };
+      const merged = MapsExtractor.mergeLead(summary, detail);
+      assert.equal(merged.website, 'https://kopikenangan.com');
+      assert.equal(merged.phoneType, 'Mobile');
+      assert.equal(merged.whatsappUrl, 'https://wa.me/628123456789');
+      assert.equal(merged.websiteStatus, 'Real Website');
+      assert.ok(merged.leadScore >= 85);
+    });
+
+    test('Extractor normalizes Indonesian Mobile vs Landline numbers and classifies websites', () => {
+      assert.deepEqual(MapsExtractor.normalizePhoneInfo('0812-3456-7890'), {
+        phoneType: 'Mobile',
+        whatsappUrl: 'https://wa.me/6281234567890'
+      });
+      assert.deepEqual(MapsExtractor.normalizePhoneInfo('(021) 555-1234'), {
+        phoneType: 'Landline',
+        whatsappUrl: ''
+      });
+      assert.equal(MapsExtractor.classifyWebsite(''), 'No Website');
+      assert.equal(MapsExtractor.classifyWebsite('https://www.instagram.com/kopisenja/'), 'Social/Bio Only');
+      assert.equal(MapsExtractor.classifyWebsite('https://linktr.ee/kopisenja'), 'Social/Bio Only');
+      assert.equal(MapsExtractor.classifyWebsite('https://kopisenja.co.id'), 'Real Website');
+    });
+
+    await testAsync('Exporter toTSV & copyTSV sanitize tabs, newlines, and formula prefixes', async () => {
+      let copiedText = '';
+      const res = await Exporter.copyTSV(
+        [
+          {
+            title: '=EVIL\tName\nLine2',
+            category: 'Cafe',
+            phone: '08123456789',
+            phoneType: 'Mobile',
+            whatsappUrl: 'https://wa.me/628123456789',
+            website: '',
+            websiteStatus: 'No Website',
+            rating: 4.7,
+            reviewCount: 45,
+            leadScore: 75,
+            address: 'Jl. A',
+            operatingHours: '08:00',
+            latitude: -6.2,
+            longitude: 106.8,
+            plusCode: 'QRC5+7J',
+            searchQuery: 'kopi jaksel',
+            mapsUrl: 'https://www.google.com/maps/place/x',
+            scrapedAt: '2026-11-27T10:00:00Z'
+          }
+        ],
+        {
+          async writeText(text) {
+            copiedText = text;
+          }
+        }
+      );
+      assert.equal(res.ok, true);
+      const lines = copiedText.split('\r\n');
+      assert.equal(lines.length, 2);
+      assert.equal(lines[0].split('\t').length, 18);
+      const rowCols = lines[1].split('\t');
+      assert.equal(rowCols.length, 18);
+      assert.equal(rowCols[0], "'=EVIL Name Line2");
+      assert.equal(rowCols[4], 'https://wa.me/628123456789');
+      assert.equal(rowCols[15], 'kopi jaksel');
+    });
+
+    test('Side Panel popup.js remains free of innerHTML, alert(), and confirm()', () => {
+      const popupCode = fs.readFileSync(path.join(ROOT, 'popup', 'popup.js'), 'utf8');
+      assert.equal(/\.innerHTML\s*=/.test(popupCode), false);
+      assert.equal(/\balert\s*\(/.test(popupCode), false);
+      assert.equal(/\bconfirm\s*\(/.test(popupCode), false);
     });
 
     const failed = results.filter(r => !r.pass);
