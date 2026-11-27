@@ -14,8 +14,10 @@ Runs entirely inside your browser. No external servers, no account required, and
 - **Quick Filters**: Filter results during scraping to keep only businesses with a phone number, a website URL, or both.
 - **Live Preview Search**: Search extracted records directly inside the side panel by business name, category, phone number, or address.
 - **Place ID Deduplication**: Tracks venues by Google Maps Place ID (`CID` / `ChIJ`) and URL, keeping separate branches with identical names distinct while avoiding duplicate rows.
-- **Safe CSV Export**: Prepends a UTF-8 BOM (`\uFEFF`) and follows RFC 4180 quoting with OWASP formula-injection sanitization so exports open cleanly in Microsoft Excel, Google Sheets, and CRMs without executing unintended spreadsheet formulas.
-- **JSON Export**: Provides structured data ready for developer pipelines, databases, or CRM ingestion.
+- **B2B Lead Enrichment**: Automatically classifies `Mobile` vs `Landline` numbers, generates direct `https://wa.me/...` links for mobile numbers, classifies websites (`Real Website`, `Social/Bio Only`, `No Website`), extracts `Latitude`/`Longitude` + `Plus Code`, and computes a deterministic `Lead Score (0–100)`.
+- **Interactive Side Panel & Filters**: Includes real-time telemetry (`Inspected / Saved / Skipped`), determinate progress bar, post-scrape filter pills (`All`, `WA Ready`, `No Website`, `4.5+`), expandable table view, and 1-click row actions (`Copy Phone`, `Open WhatsApp`, `Open Maps`, `Delete`).
+- **1-Click Copy for Google Sheets (TSV)**: Copies sanitized Tab-Separated Values directly to your clipboard so you can paste (`Ctrl+V`) into Google Sheets or Excel without downloading a file.
+- **Safe CSV & JSON Export**: Prepends a UTF-8 BOM (`\uFEFF`) and follows RFC 4180 quoting with OWASP formula-injection sanitization across 18 B2B and geospatial columns.
 - **Local Storage Persistence**: Saves progress to `chrome.storage.local` automatically so data is preserved if the panel is closed.
 
 ## Extracted Data Fields
