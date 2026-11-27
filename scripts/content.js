@@ -13,6 +13,8 @@
   let extractedMap = new Map(); // key: id / url -> MapLead
   let processedIds = new Set(); // melacak kartu yang sudah diperiksa (termasuk yang terfilter)
   let pendingStorageCount = 0;
+  let skippedCount = 0;
+  let currentSearchQuery = '';
   let storageWriteChain = Promise.resolve();
 
   let scrapeConfig = {
@@ -86,6 +88,7 @@
         extractedMap.clear();
         processedIds.clear();
         pendingStorageCount = 0;
+        skippedCount = 0;
         sendStatus('IDLE', 'Data berhasil dikosongkan.');
         sendResponse({ status: 'cleared' });
         return false;
@@ -98,6 +101,10 @@
           isScraping,
           isPaused,
           count: extractedMap.size,
+          inspectedCount: processedIds.size,
+          skippedCount,
+          maxLeads: scrapeConfig.maxLeads,
+          searchQuery: currentSearchQuery || detectSearchQuery(),
           config: scrapeConfig
         });
         return false;
@@ -177,6 +184,8 @@
     isScraping = true;
     isPaused = false;
     scrollAttempts = 0;
+    skippedCount = 0;
+    currentSearchQuery = detectSearchQuery();
 
     const token = beginNewRun();
     sendStatus('SCRAPING', `Memulai ekstraksi... (${extractedMap.size} leads tersimpan)`);
@@ -184,25 +193,86 @@
     return { status: 'started' };
   }
 
-  async function fetchMatchedDetailPanel(expectedTitle, token) {
-    const normExpected = (expectedTitle || '').trim().toLowerCase();
-    await delay(400 + Math.random() * 200);
-
-    let lastPanel = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (!isRunActive(token)) break;
-      const panelData = window.MapsExtractor ? window.MapsExtractor.extractFromDetailPanel(expectedTitle) : null;
-      if (panelData) {
-        lastPanel = panelData;
-        const normPanel = (panelData.title || '').trim().toLowerCase();
-        const titleMatches = !normExpected || (normPanel && (normPanel.includes(normExpected) || normExpected.includes(normPanel)));
-        if (titleMatches && (panelData.phone || panelData.address)) {
-          return panelData;
+  function detectSearchQuery() {
+    if (typeof document !== 'undefined') {
+      const inputEl = document.querySelector('input#searchboxinput, input[name="q"]');
+      if (inputEl && inputEl.value && inputEl.value.trim()) {
+        return inputEl.value.trim();
+      }
+    }
+    if (typeof window !== 'undefined' && window.location && window.location.pathname) {
+      const match = window.location.pathname.match(/\/maps\/search\/([^/@?]+)/);
+      if (match) {
+        try {
+          return decodeURIComponent(match[1].replace(/\+/g, ' ')).trim();
+        } catch {
+          return match[1].replace(/\+/g, ' ').trim();
         }
       }
-      await delay(300);
     }
-    return lastPanel;
+    return '';
+  }
+
+  async function fetchMatchedDetailPanel(expectedTitle, token) {
+    const isPanelReady = (panelData) => {
+      if (!panelData || !window.MapsExtractor) return false;
+      const titleMatches = window.MapsExtractor.titlesMatch(expectedTitle, panelData.title);
+      return titleMatches && Boolean(panelData.phone || panelData.address || panelData.website || panelData.operatingHours);
+    };
+
+    await delay(220 + Math.random() * 120);
+    if (!isRunActive(token)) return null;
+
+    let lastPanel = window.MapsExtractor ? window.MapsExtractor.extractFromDetailPanel(expectedTitle) : null;
+    if (isPanelReady(lastPanel)) return lastPanel;
+
+    if (typeof MutationObserver === 'undefined' || !document.body) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!isRunActive(token)) break;
+        await delay(280);
+        const panelData = window.MapsExtractor ? window.MapsExtractor.extractFromDetailPanel(expectedTitle) : null;
+        if (panelData) {
+          lastPanel = panelData;
+          if (isPanelReady(panelData)) return panelData;
+        }
+      }
+      return lastPanel;
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let observer = null;
+      let intervalId = null;
+      let timeoutId = null;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (observer) observer.disconnect();
+        if (intervalId) clearInterval(intervalId);
+        if (timeoutId) clearTimeout(timeoutId);
+        resolve(result);
+      };
+
+      const checkNow = () => {
+        if (!isRunActive(token)) {
+          finish(lastPanel);
+          return;
+        }
+        const panelData = window.MapsExtractor ? window.MapsExtractor.extractFromDetailPanel(expectedTitle) : null;
+        if (panelData) {
+          lastPanel = panelData;
+          if (isPanelReady(panelData)) {
+            finish(panelData);
+          }
+        }
+      };
+
+      observer = new MutationObserver(checkNow);
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+      intervalId = setInterval(checkNow, 250);
+      timeoutId = setTimeout(() => finish(lastPanel), 1400);
+    });
   }
 
   async function runScrapingLoop(token) {
@@ -264,16 +334,20 @@
 
             if (!isRunActive(token)) break;
 
+            detailedLead.searchQuery = detailedLead.searchQuery || currentSearchQuery || detectSearchQuery() || '';
+
             // Evaluasi filter cepat
             if (scrapeConfig.onlyWithPhone && !detailedLead.phone) {
+              skippedCount += 1;
               sendStatus('SCRAPING', `Melewati (tanpa telepon): ${detailedLead.title}`);
-              await delay(400 + Math.random() * 300);
+              await delay(300 + Math.random() * 200);
               continue;
             }
 
             if (scrapeConfig.onlyWithWebsite && !detailedLead.website) {
+              skippedCount += 1;
               sendStatus('SCRAPING', `Melewati (tanpa website): ${detailedLead.title}`);
-              await delay(400 + Math.random() * 300);
+              await delay(300 + Math.random() * 200);
               continue;
             }
 
@@ -380,6 +454,10 @@
       payload: {
         state,
         totalCount: extractedMap.size,
+        inspectedCount: processedIds.size,
+        skippedCount,
+        maxLeads: scrapeConfig.maxLeads,
+        searchQuery: currentSearchQuery,
         statusText
       }
     }).catch(() => {}); // Abaikan jika listener belum siap

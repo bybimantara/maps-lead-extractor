@@ -99,7 +99,7 @@
         }
       });
 
-      return {
+      return this.enrichLead({
         id: mapsUrl ? (this.cleanPlaceId(mapsUrl) || this.slugify(title)) : this.slugify(title),
         title,
         category: category.trim(),
@@ -109,9 +109,11 @@
         address: address.trim(),
         website: '',
         operatingHours: '',
+        plusCode: '',
+        searchQuery: '',
         mapsUrl: mapsUrl.split('?')[0] || mapsUrl,
         scrapedAt: new Date().toISOString()
-      };
+      });
     },
 
     /**
@@ -123,14 +125,14 @@
       const panes = Array.from(document.querySelectorAll('[role="main"]'));
       if (panes.length === 0) return null;
 
-      const normExpected = expectedTitle.trim().toLowerCase();
+      const normExpected = this.normalizeTitleForMatch(expectedTitle);
       let mainPane = null;
 
       if (normExpected) {
         mainPane = panes.find(pane => {
           const h1 = pane.querySelector('h1');
-          const h1Text = (h1 ? h1.innerText : (pane.getAttribute('aria-label') || '')).trim().toLowerCase();
-          return h1Text && (h1Text.includes(normExpected) || normExpected.includes(h1Text));
+          const h1Text = h1 ? h1.innerText : (pane.getAttribute('aria-label') || '');
+          return this.titlesMatch(expectedTitle, h1Text);
         });
       }
 
@@ -224,10 +226,17 @@
         operatingHours = hoursEl.getAttribute('aria-label') || (hoursEl.innerText || '').replace(/\n/g, ' ').trim();
       }
 
+      // Plus Code
+      let plusCode = '';
+      const olocEl = mainPane.querySelector('[data-item-id="oloc"]');
+      if (olocEl) {
+        plusCode = (olocEl.innerText || olocEl.getAttribute('aria-label') || '').replace(/^[^\n]*\n/, '').trim();
+      }
+
       const currentUrl = typeof window !== 'undefined' && window.location ? window.location.href : '';
       const mapsUrl = currentUrl.includes('/maps/place/') ? currentUrl.split('?')[0] : '';
 
-      return {
+      return this.enrichLead({
         id: this.cleanPlaceId(currentUrl) || this.slugify(title),
         title,
         category,
@@ -237,25 +246,25 @@
         address,
         website,
         operatingHours,
+        plusCode,
+        searchQuery: '',
         mapsUrl,
         scrapedAt: new Date().toISOString()
-      };
+      });
     },
 
     /**
      * Gabungkan ringkasan kartu dan panel detail secara aman tanpa menimpa nilai non-kosong atau panel yang tidak cocok
      */
     mergeLead(summary, panelData) {
-      if (!summary) return panelData || null;
-      if (!panelData) return summary;
+      if (!summary) return panelData ? this.enrichLead(panelData) : null;
+      if (!panelData) return this.enrichLead(summary);
 
-      const sumTitle = (summary.title || '').trim().toLowerCase();
-      const panTitle = (panelData.title || '').trim().toLowerCase();
-      if (sumTitle && panTitle && !panTitle.includes(sumTitle) && !sumTitle.includes(panTitle)) {
-        return summary;
+      if (!this.titlesMatch(summary.title, panelData.title)) {
+        return this.enrichLead(summary);
       }
 
-      return {
+      return this.enrichLead({
         id: summary.id || panelData.id,
         title: panelData.title || summary.title || '',
         category: panelData.category || summary.category || '',
@@ -265,9 +274,149 @@
         address: panelData.address || summary.address || '',
         website: panelData.website || summary.website || '',
         operatingHours: panelData.operatingHours || summary.operatingHours || '',
+        plusCode: panelData.plusCode || summary.plusCode || '',
+        searchQuery: summary.searchQuery || panelData.searchQuery || '',
         mapsUrl: summary.mapsUrl || panelData.mapsUrl || '',
         scrapedAt: new Date().toISOString()
+      });
+    },
+
+    normalizeTitleForMatch(title) {
+      return String(title || '')
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/\s*(?:\.{2,}|…)+\s*$/u, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    },
+
+    titlesMatch(titleA, titleB) {
+      const normA = this.normalizeTitleForMatch(titleA);
+      const normB = this.normalizeTitleForMatch(titleB);
+      if (!normA || !normB) return true;
+      return normA.includes(normB) || normB.includes(normA);
+    },
+
+    extractCoordinates(url) {
+      if (!url) return { latitude: null, longitude: null };
+      const pinMatch = String(url).match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+      if (pinMatch) {
+        return { latitude: parseFloat(pinMatch[1]), longitude: parseFloat(pinMatch[2]) };
+      }
+      const atMatch = String(url).match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+      if (atMatch) {
+        return { latitude: parseFloat(atMatch[1]), longitude: parseFloat(atMatch[2]) };
+      }
+      return { latitude: null, longitude: null };
+    },
+
+    cleanWebsiteUrl(rawUrl) {
+      if (!rawUrl) return '';
+      const trimmed = String(rawUrl).trim();
+      try {
+        const parsed = new URL(trimmed);
+        if ((parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') && parsed.pathname === '/url') {
+          return parsed.searchParams.get('q') || parsed.searchParams.get('url') || trimmed;
+        }
+        return trimmed;
+      } catch {
+        return trimmed;
+      }
+    },
+
+    normalizePhoneInfo(rawPhone, defaultCountry = '62') {
+      if (!rawPhone) return { phoneType: 'Unknown', whatsappUrl: '' };
+      const raw = String(rawPhone).trim();
+      const hasParenArea = /^\s*\(0\d{1,4}\)/.test(raw);
+      const digits = raw.replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 15) {
+        return { phoneType: 'Unknown', whatsappUrl: '' };
+      }
+
+      let e164 = digits;
+      let isMobile = false;
+
+      if (digits.startsWith('08')) {
+        e164 = defaultCountry + digits.slice(1);
+        isMobile = true;
+      } else if (digits.startsWith('628')) {
+        e164 = digits;
+        isMobile = true;
+      } else if (digits.startsWith('0') && !digits.startsWith('08')) {
+        return { phoneType: 'Landline', whatsappUrl: '' };
+      } else if (digits.startsWith('62') && !digits.startsWith('628')) {
+        return { phoneType: 'Landline', whatsappUrl: '' };
+      } else if (!hasParenArea && raw.startsWith('+') && digits.length >= 9) {
+        isMobile = true;
+      }
+
+      return {
+        phoneType: isMobile ? 'Mobile' : (hasParenArea ? 'Landline' : 'Unknown'),
+        whatsappUrl: isMobile ? `https://wa.me/${e164}` : ''
       };
+    },
+
+    classifyWebsite(websiteUrl) {
+      if (!websiteUrl) return 'No Website';
+      try {
+        const host = new URL(websiteUrl).hostname.toLowerCase().replace(/^www\./, '');
+        const socialOrBioHosts = [
+          'instagram.com', 'facebook.com', 'fb.com', 'tiktok.com', 'linktr.ee',
+          'wa.me', 'api.whatsapp.com', 'sites.google.com', 'heylink.me',
+          'taplink.cc', 'bio.site', 'beacons.ai'
+        ];
+        if (socialOrBioHosts.some(h => host === h || host.endsWith('.' + h))) {
+          return 'Social/Bio Only';
+        }
+        return 'Real Website';
+      } catch {
+        return 'Real Website';
+      }
+    },
+
+    computeLeadScore(lead) {
+      let score = 0;
+      if (lead.phoneType === 'Mobile') score += 35;
+      else if (lead.phone) score += 15;
+
+      if (typeof lead.rating === 'number') {
+        if (lead.rating >= 4.5) score += 20;
+        else if (lead.rating >= 4.0) score += 12;
+      }
+
+      if (lead.reviewCount >= 50) score += 20;
+      else if (lead.reviewCount >= 10) score += 12;
+      else if (lead.reviewCount > 0) score += 5;
+
+      if (lead.websiteStatus === 'Real Website') score += 15;
+      else if (lead.websiteStatus === 'Social/Bio Only') score += 10;
+
+      if (lead.address) score += 5;
+      if (lead.operatingHours) score += 5;
+      return Math.min(100, score);
+    },
+
+    enrichLead(lead) {
+      const website = this.cleanWebsiteUrl(lead.website || '');
+      const hasValidCoords = typeof lead.latitude === 'number' && typeof lead.longitude === 'number';
+      const coords = hasValidCoords
+        ? { latitude: lead.latitude, longitude: lead.longitude }
+        : this.extractCoordinates(lead.mapsUrl || '');
+      const { phoneType, whatsappUrl } = this.normalizePhoneInfo(lead.phone || '');
+      const websiteStatus = this.classifyWebsite(website);
+      const enriched = {
+        ...lead,
+        website,
+        phoneType,
+        whatsappUrl,
+        websiteStatus,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        plusCode: lead.plusCode || '',
+        searchQuery: lead.searchQuery || ''
+      };
+      enriched.leadScore = this.computeLeadScore(enriched);
+      return enriched;
     },
 
     /**
