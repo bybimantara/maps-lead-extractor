@@ -7,8 +7,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   const statusBadge = document.getElementById('statusBadge');
   const leadCountEl = document.getElementById('leadCount');
   const statusTextEl = document.getElementById('statusText');
+  const queryBadge = document.getElementById('queryBadge');
+  const storageQuotaBadge = document.getElementById('storageQuotaBadge');
+  const progressTrack = document.getElementById('progressTrack');
+  const progressBar = document.getElementById('progressBar');
+  const statInspected = document.getElementById('statInspected');
+  const statSaved = document.getElementById('statSaved');
+  const statSkipped = document.getElementById('statSkipped');
   const btnReloadTab = document.getElementById('btnReloadTab');
   const inputMaxLeads = document.getElementById('inputMaxLeads');
+  const presetChips = Array.from(document.querySelectorAll('.preset-chip'));
   const chkOnlyPhone = document.getElementById('chkOnlyPhone');
   const chkOnlyWebsite = document.getElementById('chkOnlyWebsite');
   const btnStart = document.getElementById('btnStart');
@@ -19,24 +27,61 @@ document.addEventListener('DOMContentLoaded', async () => {
   const clearConfirmBar = document.getElementById('clearConfirmBar');
   const btnConfirmClear = document.getElementById('btnConfirmClear');
   const btnCancelClear = document.getElementById('btnCancelClear');
+  const btnCopyTSV = document.getElementById('btnCopyTSV');
   const btnExportCSV = document.getElementById('btnExportCSV');
   const btnExportJSON = document.getElementById('btnExportJSON');
   const previewTitle = document.getElementById('previewTitle');
   const searchPreview = document.getElementById('searchPreview');
+  const btnToggleExpand = document.getElementById('btnToggleExpand');
+  const viewPills = Array.from(document.querySelectorAll('.view-pill'));
   const previewBody = document.getElementById('previewBody');
   const emptyState = document.getElementById('emptyState');
 
   const SCRAPING_TAB_SESSION_KEY = 'scraping_tab_id';
   let currentLeads = [];
+  let activeViewFilter = 'all';
+  let isTableExpanded = false;
+  let telemetry = {
+    inspectedCount: 0,
+    skippedCount: 0,
+    maxLeads: 0,
+    searchQuery: ''
+  };
 
   // 1. Muat konfigurasi, data, & status aktif
   await loadScrapeConfig();
   await refreshStoredData();
   await checkActiveTabMapsStatus();
+  await updateStorageQuota();
 
   // 2. Simpan konfigurasi saat user mengubah input/filter
   [inputMaxLeads, chkOnlyPhone, chkOnlyWebsite].forEach(el => {
     el.addEventListener('change', saveScrapeConfig);
+  });
+
+  presetChips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      if (inputMaxLeads.disabled) return;
+      const val = parseInt(chip.dataset.preset, 10) || 0;
+      inputMaxLeads.value = val > 0 ? String(val) : '';
+      saveScrapeConfig();
+    });
+  });
+
+  viewPills.forEach(pill => {
+    pill.addEventListener('click', () => {
+      activeViewFilter = pill.dataset.filter || 'all';
+      viewPills.forEach(p => p.classList.toggle('active', p === pill));
+      updatePreviewTable(currentLeads);
+    });
+  });
+
+  btnToggleExpand.addEventListener('click', () => {
+    isTableExpanded = !isTableExpanded;
+    document.body.classList.toggle('table-expanded', isTableExpanded);
+    btnToggleExpand.textContent = isTableExpanded ? '⤡' : '⤢';
+    btnToggleExpand.title = isTableExpanded ? 'Ciutkan tabel' : 'Perluas tabel';
+    updatePreviewTable(currentLeads);
   });
 
   searchPreview.addEventListener('input', () => {
@@ -164,10 +209,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     await clearScrapingTabId();
     currentLeads = [];
     searchPreview.value = '';
+    telemetry.inspectedCount = 0;
+    telemetry.skippedCount = 0;
+    updateTelemetryUI(0);
     updatePreviewTable([]);
     leadCountEl.innerText = '0';
+    btnCopyTSV.disabled = true;
     btnExportCSV.disabled = true;
     btnExportJSON.disabled = true;
+    await updateStorageQuota();
 
     const tab = await getTargetMapsTab();
     if (tab && tab.id && isSupportedMapsUrl(tab.url)) {
@@ -181,9 +231,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     setUIState('IDLE', 'Data berhasil dikosongkan.');
   });
 
+  btnCopyTSV.addEventListener('click', async () => {
+    if (!window.Exporter) return;
+    const targetLeads = getExportTargetLeads();
+    const res = await window.Exporter.copyTSV(targetLeads);
+    if (res && res.ok) {
+      statusTextEl.textContent = `✓ ${res.count} leads disalin ke clipboard (siap paste di Google Sheets)!`;
+    } else if (res && res.error) {
+      setUIState('ERROR', res.error);
+    }
+  });
+
   btnExportCSV.addEventListener('click', () => {
     if (!window.Exporter) return;
-    const res = window.Exporter.downloadCSV(currentLeads);
+    const res = window.Exporter.downloadCSV(getExportTargetLeads());
     if (res && !res.ok && res.error) {
       setUIState('ERROR', res.error);
     }
@@ -191,23 +252,41 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   btnExportJSON.addEventListener('click', () => {
     if (!window.Exporter) return;
-    const res = window.Exporter.downloadJSON(currentLeads);
+    const res = window.Exporter.downloadJSON(getExportTargetLeads());
     if (res && !res.ok && res.error) {
       setUIState('ERROR', res.error);
     }
   });
 
-  // 4. Listener pesan dari content script
+  // 4. Listener pesan dari content script & lifecycle tab
+  if (chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (changeInfo.status === 'complete' && tab && tab.active && isSupportedMapsUrl(tab.url)) {
+        checkActiveTabMapsStatus();
+      }
+    });
+  }
+  if (chrome.tabs && chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener(() => {
+      checkActiveTabMapsStatus();
+    });
+  }
+
   chrome.runtime.onMessage.addListener((message) => {
     if (!message || !message.action) return;
 
     if (message.action === 'STATUS_UPDATE') {
       const payload = message.payload || {};
       const nextState = (payload.state || 'IDLE').toUpperCase();
+      if (typeof payload.inspectedCount === 'number') telemetry.inspectedCount = payload.inspectedCount;
+      if (typeof payload.skippedCount === 'number') telemetry.skippedCount = payload.skippedCount;
+      if (typeof payload.maxLeads === 'number') telemetry.maxLeads = payload.maxLeads;
+      if (typeof payload.searchQuery === 'string' && payload.searchQuery) telemetry.searchQuery = payload.searchQuery;
+
       setUIState(nextState, payload.statusText);
-      if (typeof payload.totalCount === 'number') {
-        leadCountEl.innerText = payload.totalCount;
-      }
+      const count = typeof payload.totalCount === 'number' ? payload.totalCount : currentLeads.length;
+      leadCountEl.innerText = count;
+      updateTelemetryUI(count);
       if (nextState === 'FINISHED' || nextState === 'IDLE' || nextState === 'ERROR') {
         clearScrapingTabId();
         refreshStoredData();
@@ -223,9 +302,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         currentLeads.push(lead);
       }
       leadCountEl.innerText = currentLeads.length;
+      btnCopyTSV.disabled = currentLeads.length === 0;
       btnExportCSV.disabled = currentLeads.length === 0;
       btnExportJSON.disabled = currentLeads.length === 0;
+      updateTelemetryUI(currentLeads.length);
       updatePreviewTable(currentLeads);
+      updateStorageQuota();
     }
   });
 
@@ -283,14 +365,88 @@ document.addEventListener('DOMContentLoaded', async () => {
       const res = await chrome.storage.local.get('maps_leads_data');
       currentLeads = Array.isArray(res.maps_leads_data) ? res.maps_leads_data : [];
       leadCountEl.innerText = currentLeads.length;
+      updateTelemetryUI(currentLeads.length);
       updatePreviewTable(currentLeads);
 
       const hasData = currentLeads.length > 0;
+      btnCopyTSV.disabled = !hasData;
       btnExportCSV.disabled = !hasData;
       btnExportJSON.disabled = !hasData;
+      await updateStorageQuota();
     } catch (e) {
       console.warn('Gagal membaca storage:', e);
     }
+  }
+
+  function updateTelemetryUI(savedCount) {
+    const inspected = Math.max(telemetry.inspectedCount, savedCount);
+    statInspected.textContent = `Diperiksa: ${inspected}`;
+    statSaved.textContent = `Tersimpan: ${savedCount}`;
+    statSkipped.textContent = `Dilewati: ${telemetry.skippedCount}`;
+
+    if (telemetry.searchQuery) {
+      queryBadge.textContent = `📍 ${telemetry.searchQuery}`;
+      queryBadge.title = telemetry.searchQuery;
+    }
+
+    if (telemetry.maxLeads > 0) {
+      const pct = Math.min(100, Math.round((savedCount / telemetry.maxLeads) * 100));
+      progressTrack.style.display = 'block';
+      progressBar.style.width = `${pct}%`;
+    } else {
+      progressTrack.style.display = 'none';
+      progressBar.style.width = '0%';
+    }
+  }
+
+  async function updateStorageQuota() {
+    if (!chrome.storage || !chrome.storage.local || !chrome.storage.local.getBytesInUse) return;
+    try {
+      const bytes = await chrome.storage.local.getBytesInUse('maps_leads_data');
+      const kb = (bytes / 1024).toFixed(1);
+      storageQuotaBadge.textContent = `${kb} KB / 10 MB`;
+    } catch (e) {}
+  }
+
+  function getFilteredLeads(leads) {
+    const query = searchPreview.value.trim().toLowerCase();
+    return (leads || []).filter(item => {
+      if (activeViewFilter === 'wa' && !item.whatsappUrl && item.phoneType !== 'Mobile') {
+        return false;
+      }
+      if (activeViewFilter === 'no_website' && item.website && item.websiteStatus === 'Real Website') {
+        return false;
+      }
+      if (activeViewFilter === 'high_rating' && !(typeof item.rating === 'number' && item.rating >= 4.5)) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        (item.title || '').toLowerCase().includes(query) ||
+        (item.category || '').toLowerCase().includes(query) ||
+        (item.phone || '').toLowerCase().includes(query) ||
+        (item.address || '').toLowerCase().includes(query) ||
+        (item.searchQuery || '').toLowerCase().includes(query)
+      );
+    });
+  }
+
+  function getExportTargetLeads() {
+    const hasFilter = activeViewFilter !== 'all' || searchPreview.value.trim().length > 0;
+    return hasFilter ? getFilteredLeads(currentLeads) : currentLeads;
+  }
+
+  async function deleteLeadById(leadId) {
+    currentLeads = currentLeads.filter(item => item.id !== leadId);
+    await chrome.storage.local.set({ maps_leads_data: currentLeads });
+    leadCountEl.innerText = currentLeads.length;
+    const hasData = currentLeads.length > 0;
+    btnCopyTSV.disabled = !hasData;
+    btnExportCSV.disabled = !hasData;
+    btnExportJSON.disabled = !hasData;
+    updateTelemetryUI(currentLeads.length);
+    updatePreviewTable(currentLeads);
+    await updateStorageQuota();
   }
 
   function updatePreviewTable(leads) {
@@ -304,50 +460,124 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    const filtered = query
-      ? leads.filter(item =>
-          (item.title || '').toLowerCase().includes(query) ||
-          (item.category || '').toLowerCase().includes(query) ||
-          (item.phone || '').toLowerCase().includes(query) ||
-          (item.address || '').toLowerCase().includes(query)
-        )
-      : leads;
+    const filtered = getFilteredLeads(leads);
 
     if (filtered.length === 0) {
       previewTitle.innerText = 'Hasil Filter (0)';
-      emptyState.innerText = `Tidak ada data yang cocok dengan "${searchPreview.value.trim()}".`;
+      emptyState.innerText = query
+        ? `Tidak ada data yang cocok dengan "${searchPreview.value.trim()}".`
+        : 'Tidak ada data yang cocok dengan filter ini.';
       emptyState.style.display = 'block';
       return;
     }
 
     emptyState.style.display = 'none';
-    const recent = filtered.slice(-25).reverse();
-    previewTitle.innerText = query
+    const rowsToRender = isTableExpanded ? filtered.slice().reverse() : filtered.slice(-25).reverse();
+    previewTitle.innerText = (query || activeViewFilter !== 'all')
       ? `Hasil Filter (${filtered.length})`
-      : `Pratinjau Data (${Math.min(filtered.length, 25)} Terbaru)`;
+      : (isTableExpanded ? `Semua Data (${filtered.length})` : `Pratinjau (${Math.min(filtered.length, 25)} Terbaru)`);
 
     const fragment = document.createDocumentFragment();
-    recent.forEach(item => {
+    rowsToRender.forEach(item => {
       const tr = document.createElement('tr');
 
-      const tdTitle = document.createElement('td');
-      tdTitle.textContent = item.title || '-';
-      if (item.title) tdTitle.title = item.title;
+      // Kolom 1: Prospek Bisnis (2 baris)
+      const tdInfo = document.createElement('td');
+      const divTitle = document.createElement('div');
+      divTitle.className = 'lead-cell-title';
+      divTitle.textContent = item.title || '-';
+      if (item.title) divTitle.title = item.title;
 
-      const tdCategory = document.createElement('td');
-      tdCategory.textContent = item.category || '-';
-      if (item.category) tdCategory.title = item.category;
+      const divSub = document.createElement('div');
+      divSub.className = 'lead-cell-sub';
+      const ratingPart = item.rating !== null && item.rating !== undefined && item.rating !== '' ? `⭐ ${item.rating}` : '⭐ -';
+      const catPart = item.category || 'Bisnis';
+      divSub.textContent = `${catPart} · ${ratingPart}`;
+      if (item.address) divSub.title = item.address;
+      tdInfo.append(divTitle, divSub);
 
-      const tdPhone = document.createElement('td');
-      tdPhone.textContent = item.phone || '-';
-      if (item.phone) tdPhone.title = item.phone;
+      // Kolom 2: Kontak & Skor
+      const tdContact = document.createElement('td');
+      const divPhone = document.createElement('div');
+      divPhone.className = item.phone ? 'lead-phone-text' : 'lead-phone-text empty';
+      divPhone.textContent = item.phone || 'Tanpa telepon';
+      if (item.phone) divPhone.title = item.phone;
 
-      const tdRating = document.createElement('td');
-      tdRating.textContent = item.rating !== null && item.rating !== undefined && item.rating !== ''
-        ? `⭐ ${item.rating}`
-        : '-';
+      const divBadges = document.createElement('div');
+      divBadges.className = 'lead-badges';
+      const scoreSpan = document.createElement('span');
+      scoreSpan.className = 'score-pill';
+      scoreSpan.textContent = `Skor ${typeof item.leadScore === 'number' ? item.leadScore : '-'}`;
+      divBadges.appendChild(scoreSpan);
 
-      tr.append(tdTitle, tdCategory, tdPhone, tdRating);
+      if (item.whatsappUrl) {
+        const waSpan = document.createElement('span');
+        waSpan.className = 'tag-pill wa';
+        waSpan.textContent = 'WA';
+        divBadges.appendChild(waSpan);
+      } else if (!item.website || item.websiteStatus === 'No Website') {
+        const noWebSpan = document.createElement('span');
+        noWebSpan.className = 'tag-pill noweb';
+        noWebSpan.textContent = 'No Web';
+        divBadges.appendChild(noWebSpan);
+      }
+      tdContact.append(divPhone, divBadges);
+
+      // Kolom 3: Aksi Cepat
+      const tdActions = document.createElement('td');
+      const actionWrap = document.createElement('div');
+      actionWrap.className = 'row-actions';
+
+      const btnCopy = document.createElement('button');
+      btnCopy.type = 'button';
+      btnCopy.className = 'btn-row-action';
+      btnCopy.textContent = '📋';
+      btnCopy.title = item.phone ? `Salin ${item.phone}` : 'Tidak ada nomor';
+      btnCopy.disabled = !item.phone;
+      btnCopy.addEventListener('click', async () => {
+        if (!item.phone || !navigator.clipboard) return;
+        await navigator.clipboard.writeText(item.phone);
+        btnCopy.textContent = '✓';
+        setTimeout(() => { btnCopy.textContent = '📋'; }, 1200);
+      });
+      actionWrap.appendChild(btnCopy);
+
+      if (item.whatsappUrl) {
+        const btnWa = document.createElement('button');
+        btnWa.type = 'button';
+        btnWa.className = 'btn-row-action';
+        btnWa.textContent = '💬';
+        btnWa.title = `Buka WhatsApp (${item.whatsappUrl})`;
+        btnWa.addEventListener('click', () => {
+          chrome.tabs.create({ url: item.whatsappUrl, active: false });
+        });
+        actionWrap.appendChild(btnWa);
+      }
+
+      if (item.mapsUrl) {
+        const btnMaps = document.createElement('button');
+        btnMaps.type = 'button';
+        btnMaps.className = 'btn-row-action';
+        btnMaps.textContent = '↗';
+        btnMaps.title = 'Buka di Google Maps';
+        btnMaps.addEventListener('click', () => {
+          chrome.tabs.create({ url: item.mapsUrl, active: false });
+        });
+        actionWrap.appendChild(btnMaps);
+      }
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn-row-action danger';
+      btnDel.textContent = '✕';
+      btnDel.title = 'Hapus baris ini';
+      btnDel.addEventListener('click', () => {
+        deleteLeadById(item.id);
+      });
+      actionWrap.appendChild(btnDel);
+
+      tdActions.appendChild(actionWrap);
+      tr.append(tdInfo, tdContact, tdActions);
       fragment.appendChild(tr);
     });
     previewBody.appendChild(fragment);
@@ -395,6 +625,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       const res = await chrome.tabs.sendMessage(tab.id, { action: 'CHECK_MAPS_STATUS' });
       btnReloadTab.style.display = 'none';
+      if (res) {
+        if (typeof res.inspectedCount === 'number') telemetry.inspectedCount = res.inspectedCount;
+        if (typeof res.skippedCount === 'number') telemetry.skippedCount = res.skippedCount;
+        if (typeof res.maxLeads === 'number') telemetry.maxLeads = res.maxLeads;
+        if (res.searchQuery) telemetry.searchQuery = res.searchQuery;
+        updateTelemetryUI(currentLeads.length);
+      }
       if (res && res.isScraping) {
         await setScrapingTabId(tab.id);
         setUIState(res.isPaused ? 'PAUSED' : 'SCRAPING');
